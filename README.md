@@ -1,15 +1,15 @@
 # Customer Transaction Intelligence Platform (CTIP)
-### Pure Snowflake | No Stored Procedures | State-Driven Pipeline
+### Pure Snowflake | State-Driven Pipeline
 
 ---
 
 ## 🏦 Project Overview
 
 A production-style banking data warehouse built entirely on Snowflake —  
-designed around **state-driven execution**, not procedural step-by-step control.
+designed around **state-driven execution**.
 
 Every layer reacts to the state of the layer before it.  
-No Stored Procedures. No hardcoded logic. No manual interventions.
+No hardcoded logic. No manual interventions.
 
 ---
 
@@ -94,7 +94,7 @@ CTIP/
 
 ## ⚙️ Key Design Decisions
 
-### No Stored Procedures
+### Basics
 All transformation logic — COPY INTO, MERGE, INSERT — runs directly inside Task bodies.  
 This keeps the pipeline readable, version-controllable, and free of procedural legacy patterns.
 
