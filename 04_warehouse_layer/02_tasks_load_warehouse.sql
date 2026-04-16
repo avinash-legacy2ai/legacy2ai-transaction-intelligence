@@ -1,0 +1,252 @@
+-- ============================================================
+-- PROJECT  : Customer Transaction Intelligence Platform (CTIP)
+-- LAYER    : WAREHOUSE
+-- SCRIPT   : 02_tasks_load_warehouse.sql
+-- VERSION  : V3 — Audit counts fixed for SCD2
+-- ============================================================
+-- FIXES:
+-- [OBS-4] SCD2 audit now separately counts:
+--         ROWS_EXPIRED  : rows closed in this run (EFF_END_DATE = today-1)
+--         ROWS_INSERTED : new version rows inserted (EFF_START_DATE = today)
+--         This gives a precise picture instead of total current count.
+-- ============================================================
+
+USE DATABASE BANKING_DW;
+USE WAREHOUSE BANKING_WH;
+
+-- ============================================================
+-- TASK: TASK_DIM_CUSTOMERS (SCD Type 2)
+-- ============================================================
+CREATE OR REPLACE TASK CONTROL.TASK_DIM_CUSTOMERS
+    WAREHOUSE = BANKING_WH
+    AFTER     CONTROL.TASK_STG_CUSTOMERS,
+              CONTROL.TASK_STG_ACCOUNTS,
+              CONTROL.TASK_STG_TRANSACTIONS,
+              CONTROL.TASK_STG_BRANCHES,
+              CONTROL.TASK_STG_CARDS
+    COMMENT   = 'SCD2 MERGE into DIM_CUSTOMERS — expire changed + insert new version'
+AS
+BEGIN
+    INSERT INTO CONTROL.PIPELINE_AUDIT_LOG (TASK_NAME, LAYER, EVENT, NOTES)
+    VALUES ('TASK_DIM_CUSTOMERS', 'WAREHOUSE', 'STARTED', 'SCD2 DIM_CUSTOMERS initiated');
+
+    -- Step 1: Expire changed records
+    UPDATE WAREHOUSE.DIM_CUSTOMERS TGT
+    SET
+        EFF_END_DATE = CURRENT_DATE() - 1,
+        IS_CURRENT   = FALSE
+    FROM STAGING.STG_CUSTOMERS SRC
+    WHERE TGT.CUSTOMER_ID = SRC.CUSTOMER_ID
+    AND   TGT.IS_CURRENT  = TRUE
+    AND (
+            NVL(TGT.FIRST_NAME,         '') <> NVL(SRC.FIRST_NAME,         '')
+        OR  NVL(TGT.LAST_NAME,          '') <> NVL(SRC.LAST_NAME,          '')
+        OR  NVL(TGT.CITY,               '') <> NVL(SRC.CITY,               '')
+        OR  NVL(TGT.COUNTRY,            '') <> NVL(SRC.COUNTRY,            '')
+        OR  NVL(TO_CHAR(TGT.DOB),       '') <> NVL(TO_CHAR(SRC.DOB),       '')
+    );
+
+    -- Audit expired rows — only those closed in THIS run
+    INSERT INTO CONTROL.PIPELINE_AUDIT_LOG (TASK_NAME, LAYER, EVENT, ROWS_AFFECTED, NOTES)
+    SELECT 'TASK_DIM_CUSTOMERS', 'WAREHOUSE', 'ROWS_EXPIRED', COUNT(*),
+           'DIM_CUSTOMERS — records expired this run'
+    FROM WAREHOUSE.DIM_CUSTOMERS
+    WHERE IS_CURRENT   = FALSE
+    AND   EFF_END_DATE = CURRENT_DATE() - 1;
+
+    -- Step 2: Insert new version for changed + net-new customers
+    INSERT INTO WAREHOUSE.DIM_CUSTOMERS (
+        CUSTOMER_ID, FIRST_NAME, LAST_NAME, DOB,
+        CITY, COUNTRY, EFF_START_DATE, EFF_END_DATE, IS_CURRENT
+    )
+    SELECT
+        SRC.CUSTOMER_ID, SRC.FIRST_NAME, SRC.LAST_NAME, SRC.DOB,
+        SRC.CITY, SRC.COUNTRY, CURRENT_DATE(), NULL, TRUE
+    FROM STAGING.STG_CUSTOMERS SRC
+    LEFT JOIN WAREHOUSE.DIM_CUSTOMERS TGT
+        ON  TGT.CUSTOMER_ID = SRC.CUSTOMER_ID
+        AND TGT.IS_CURRENT  = TRUE
+    WHERE TGT.CUSTOMER_ID IS NULL
+    OR (
+            NVL(TGT.FIRST_NAME,         '') <> NVL(SRC.FIRST_NAME,         '')
+        OR  NVL(TGT.LAST_NAME,          '') <> NVL(SRC.LAST_NAME,          '')
+        OR  NVL(TGT.CITY,               '') <> NVL(SRC.CITY,               '')
+        OR  NVL(TGT.COUNTRY,            '') <> NVL(SRC.COUNTRY,            '')
+        OR  NVL(TO_CHAR(TGT.DOB),       '') <> NVL(TO_CHAR(SRC.DOB),       '')
+    );
+
+    -- Audit inserted rows — only those created in THIS run
+    INSERT INTO CONTROL.PIPELINE_AUDIT_LOG (TASK_NAME, LAYER, EVENT, ROWS_AFFECTED, NOTES)
+    SELECT 'TASK_DIM_CUSTOMERS', 'WAREHOUSE', 'COMPLETED', COUNT(*),
+           'DIM_CUSTOMERS — new/updated versions inserted this run'
+    FROM WAREHOUSE.DIM_CUSTOMERS
+    WHERE IS_CURRENT     = TRUE
+    AND   EFF_START_DATE = CURRENT_DATE()
+    AND   LOAD_TIMESTAMP >= DATEADD(MINUTE, -65, CURRENT_TIMESTAMP());
+END;
+
+
+-- ============================================================
+-- TASK: TASK_DIM_ACCOUNTS (SCD Type 1)
+-- ============================================================
+CREATE OR REPLACE TASK CONTROL.TASK_DIM_ACCOUNTS
+    WAREHOUSE = BANKING_WH
+    AFTER     CONTROL.TASK_DIM_CUSTOMERS
+    COMMENT   = 'SCD1 MERGE into DIM_ACCOUNTS from STG_ACCOUNTS'
+AS
+BEGIN
+    INSERT INTO CONTROL.PIPELINE_AUDIT_LOG (TASK_NAME, LAYER, EVENT, NOTES)
+    VALUES ('TASK_DIM_ACCOUNTS', 'WAREHOUSE', 'STARTED', 'SCD1 DIM_ACCOUNTS initiated');
+
+    MERGE INTO WAREHOUSE.DIM_ACCOUNTS TGT
+    USING (SELECT DISTINCT * FROM STAGING.STG_ACCOUNTS) SRC
+    ON TGT.ACCOUNT_ID = SRC.ACCOUNT_ID
+    WHEN MATCHED AND (
+            NVL(TGT.ACCOUNT_TYPE, '') <> NVL(SRC.ACCOUNT_TYPE, '')
+        OR  NVL(TGT.STATUS,       '') <> NVL(SRC.STATUS,       '')
+        OR  NVL(TGT.BRANCH_ID,    '') <> NVL(SRC.BRANCH_ID,    '')
+    )
+    THEN UPDATE SET
+        ACCOUNT_TYPE = SRC.ACCOUNT_TYPE,
+        BRANCH_ID    = SRC.BRANCH_ID,
+        OPEN_DATE    = SRC.OPEN_DATE,
+        STATUS       = SRC.STATUS
+    WHEN NOT MATCHED THEN INSERT (
+        ACCOUNT_ID, CUSTOMER_ID, ACCOUNT_TYPE, BRANCH_ID, OPEN_DATE, STATUS
+    )
+    VALUES (
+        SRC.ACCOUNT_ID, SRC.CUSTOMER_ID, SRC.ACCOUNT_TYPE,
+        SRC.BRANCH_ID,  SRC.OPEN_DATE,   SRC.STATUS
+    );
+
+    -- SCD1: MERGE handles both insert+update atomically
+    -- Audit reflects total accounts in dim (SCD1 has no history rows)
+    INSERT INTO CONTROL.PIPELINE_AUDIT_LOG (TASK_NAME, LAYER, EVENT, ROWS_AFFECTED, NOTES)
+    SELECT 'TASK_DIM_ACCOUNTS', 'WAREHOUSE', 'COMPLETED', COUNT(*),
+           'DIM_ACCOUNTS — total records after merge'
+    FROM WAREHOUSE.DIM_ACCOUNTS;
+END;
+
+
+-- ============================================================
+-- TASK: TASK_DIM_BRANCHES (SCD Type 1)
+-- ============================================================
+CREATE OR REPLACE TASK CONTROL.TASK_DIM_BRANCHES
+    WAREHOUSE = BANKING_WH
+    AFTER     CONTROL.TASK_DIM_CUSTOMERS
+    COMMENT   = 'SCD1 MERGE into DIM_BRANCHES from STG_BRANCHES'
+AS
+BEGIN
+    INSERT INTO CONTROL.PIPELINE_AUDIT_LOG (TASK_NAME, LAYER, EVENT, NOTES)
+    VALUES ('TASK_DIM_BRANCHES', 'WAREHOUSE', 'STARTED', 'SCD1 DIM_BRANCHES initiated');
+
+    MERGE INTO WAREHOUSE.DIM_BRANCHES TGT
+    USING (SELECT DISTINCT * FROM STAGING.STG_BRANCHES) SRC
+    ON TGT.BRANCH_ID = SRC.BRANCH_ID
+    WHEN MATCHED AND (
+            NVL(TGT.BRANCH_NAME, '') <> NVL(SRC.BRANCH_NAME, '')
+        OR  NVL(TGT.CITY,        '') <> NVL(SRC.CITY,        '')
+        OR  NVL(TGT.STATE,       '') <> NVL(SRC.STATE,       '')
+        OR  NVL(TGT.COUNTRY,     '') <> NVL(SRC.COUNTRY,     '')
+    )
+    THEN UPDATE SET
+        BRANCH_NAME = SRC.BRANCH_NAME,
+        CITY        = SRC.CITY,
+        STATE       = SRC.STATE,
+        COUNTRY     = SRC.COUNTRY
+    WHEN NOT MATCHED THEN INSERT (BRANCH_ID, BRANCH_NAME, CITY, STATE, COUNTRY)
+    VALUES (SRC.BRANCH_ID, SRC.BRANCH_NAME, SRC.CITY, SRC.STATE, SRC.COUNTRY);
+
+    INSERT INTO CONTROL.PIPELINE_AUDIT_LOG (TASK_NAME, LAYER, EVENT, ROWS_AFFECTED, NOTES)
+    SELECT 'TASK_DIM_BRANCHES', 'WAREHOUSE', 'COMPLETED', COUNT(*),
+           'DIM_BRANCHES — total records after merge'
+    FROM WAREHOUSE.DIM_BRANCHES;
+END;
+
+
+-- ============================================================
+-- TASK: TASK_DIM_CARDS (SCD Type 1)
+-- ============================================================
+CREATE OR REPLACE TASK CONTROL.TASK_DIM_CARDS
+    WAREHOUSE = BANKING_WH
+    AFTER     CONTROL.TASK_DIM_CUSTOMERS
+    COMMENT   = 'SCD1 MERGE into DIM_CARDS from STG_CARDS'
+AS
+BEGIN
+    INSERT INTO CONTROL.PIPELINE_AUDIT_LOG (TASK_NAME, LAYER, EVENT, NOTES)
+    VALUES ('TASK_DIM_CARDS', 'WAREHOUSE', 'STARTED', 'SCD1 DIM_CARDS initiated');
+
+    MERGE INTO WAREHOUSE.DIM_CARDS TGT
+    USING (SELECT DISTINCT * FROM STAGING.STG_CARDS) SRC
+    ON TGT.CARD_ID = SRC.CARD_ID
+    WHEN MATCHED AND (
+            NVL(TGT.CARD_TYPE,                '') <> NVL(SRC.CARD_TYPE,                '')
+        OR  NVL(TGT.STATUS,                   '') <> NVL(SRC.STATUS,                   '')
+        OR  NVL(TO_CHAR(TGT.EXPIRY_DATE),     '') <> NVL(TO_CHAR(SRC.EXPIRY_DATE),     '')
+    )
+    THEN UPDATE SET
+        CARD_TYPE   = SRC.CARD_TYPE,
+        ISSUE_DATE  = SRC.ISSUE_DATE,
+        EXPIRY_DATE = SRC.EXPIRY_DATE,
+        STATUS      = SRC.STATUS
+    WHEN NOT MATCHED THEN INSERT (CARD_ID, ACCOUNT_ID, CARD_TYPE, ISSUE_DATE, EXPIRY_DATE, STATUS)
+    VALUES (SRC.CARD_ID, SRC.ACCOUNT_ID, SRC.CARD_TYPE, SRC.ISSUE_DATE, SRC.EXPIRY_DATE, SRC.STATUS);
+
+    INSERT INTO CONTROL.PIPELINE_AUDIT_LOG (TASK_NAME, LAYER, EVENT, ROWS_AFFECTED, NOTES)
+    SELECT 'TASK_DIM_CARDS', 'WAREHOUSE', 'COMPLETED', COUNT(*),
+           'DIM_CARDS — total records after merge'
+    FROM WAREHOUSE.DIM_CARDS;
+END;
+
+
+-- ============================================================
+-- TASK: TASK_FACT_TRANSACTIONS
+-- ============================================================
+CREATE OR REPLACE TASK CONTROL.TASK_FACT_TRANSACTIONS
+    WAREHOUSE = BANKING_WH
+    AFTER     CONTROL.TASK_DIM_ACCOUNTS,
+              CONTROL.TASK_DIM_BRANCHES,
+              CONTROL.TASK_DIM_CARDS
+    COMMENT   = 'Append FACT_TRANSACTIONS — joins all dim surrogate keys'
+AS
+BEGIN
+    INSERT INTO CONTROL.PIPELINE_AUDIT_LOG (TASK_NAME, LAYER, EVENT, NOTES)
+    VALUES ('TASK_FACT_TRANSACTIONS', 'WAREHOUSE', 'STARTED', 'FACT_TRANSACTIONS load initiated');
+
+    INSERT INTO WAREHOUSE.FACT_TRANSACTIONS (
+        TXN_ID, ACCOUNT_KEY, CUSTOMER_KEY, BRANCH_KEY, CARD_KEY,
+        TXN_TIMESTAMP, TXN_DATE, TXN_TYPE, AMOUNT, MERCHANT, CHANNEL
+    )
+    SELECT
+        T.TXN_ID,
+        DA.ACCOUNT_KEY,
+        DC.CUSTOMER_KEY,
+        DB.BRANCH_KEY,
+        DCARD.CARD_KEY,
+        T.TXN_TIMESTAMP,
+        T.TXN_DATE,
+        T.TXN_TYPE,
+        T.AMOUNT,
+        T.MERCHANT,
+        T.CHANNEL
+    FROM (
+        SELECT * FROM STAGING.STG_TRANSACTIONS
+        QUALIFY ROW_NUMBER() OVER (PARTITION BY TXN_ID ORDER BY TXN_TIMESTAMP DESC) = 1
+    ) T
+    LEFT JOIN WAREHOUSE.DIM_ACCOUNTS  DA    ON DA.ACCOUNT_ID  = T.ACCOUNT_ID
+    LEFT JOIN WAREHOUSE.DIM_CUSTOMERS DC    ON DC.CUSTOMER_ID = DA.CUSTOMER_ID
+                                           AND DC.IS_CURRENT  = TRUE
+    LEFT JOIN WAREHOUSE.DIM_BRANCHES  DB    ON DB.BRANCH_ID   = DA.BRANCH_ID
+    LEFT JOIN (
+        SELECT * FROM WAREHOUSE.DIM_CARDS
+        QUALIFY ROW_NUMBER() OVER (PARTITION BY ACCOUNT_ID ORDER BY ISSUE_DATE DESC) = 1
+    ) DCARD ON DCARD.ACCOUNT_ID = T.ACCOUNT_ID
+    WHERE T.TXN_ID NOT IN (SELECT TXN_ID FROM WAREHOUSE.FACT_TRANSACTIONS);
+
+    -- Audit: rows inserted in THIS run only
+    INSERT INTO CONTROL.PIPELINE_AUDIT_LOG (TASK_NAME, LAYER, EVENT, ROWS_AFFECTED, NOTES)
+    SELECT 'TASK_FACT_TRANSACTIONS', 'WAREHOUSE', 'COMPLETED', COUNT(*),
+           'FACT_TRANSACTIONS — rows inserted this run'
+    FROM WAREHOUSE.FACT_TRANSACTIONS
+    WHERE LOAD_TIMESTAMP >= DATEADD(MINUTE, -65, CURRENT_TIMESTAMP());
+END;

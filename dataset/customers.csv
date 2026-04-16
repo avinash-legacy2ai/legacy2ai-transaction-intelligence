@@ -1,0 +1,6 @@
+customer_id,first_name,last_name,dob,city,country,created_date
+C001,Avinash,More,1990-05-10,Pune,India,2020-01-15
+C002,Rahul,Sharma,1988-03-22,Mumbai,India,2019-11-10
+C003,Neha,Patel,1995-07-30,Ahmedabad,India,2021-06-25
+C004,Anjali,Verma,1992-09-18,Delhi,India,2022-02-12
+C005,Amit,Singh,1985-12-05,Bangalore,India,2018-08-19
